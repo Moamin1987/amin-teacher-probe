@@ -23,7 +23,7 @@ import urllib.request
 from datetime import datetime, timezone
 
 APP_NAME = "AminTech — أداة استعلام المعلمين"
-APP_VERSION = "0.9"
+APP_VERSION = "0.10"
 
 # نقطة الخدمة الأساسية مأخوذة من باكدج الموقع نفسه (main.f2936e15a59047de.js).
 API_BASE = "https://professopi.emis.gov.eg/api"
@@ -53,12 +53,14 @@ FIELDS = [
     ("hireDate", "تاريخ التعيين", ["emphiredate", "hiredate", "hire_date"]),
     ("startDate", "تاريخ بداية العمل", ["empstartdate", "startdate", "start_date"]),
     ("jobClass", "الدرجة الوظيفية", ["jobclassdesc", "jobclass", "job_class"]),
-    ("currentJob", "الوظيفة الحالية", ["jobdesc", "currentjob", "jobtitle"]),
+    ("currentJob", "الوظيفة الحالية", ["jobdesc", "currentjob", "jobtitle", "jobname"]),
     ("qualificationType", "نوع المؤهل", ["qlftypename", "qualificationtype"]),
     ("qualification", "المؤهل", ["qlfname", "qualification"]),
     ("qualificationEntity", "جهة المؤهل", ["qlfentityname", "qualificationentity"]),
 ]
 EXTRA_FIELDS = [
+    ("edaraName", "الإدارة", ["edaraname"]),
+    ("gehaName", "الجهة", ["gehaname"]),
     ("qualificationDate", "تاريخ المؤهل", ["empqlfdate", "qualificationdate"]),
     ("stage", "المرحلة", ["stagescontrol", "stage"]),
     ("subject", "المادة", ["subjectcontrol", "subject"]),
@@ -329,6 +331,7 @@ def safe_filename(text, fallback="بدون_رقم"):
 
 SOURCE_NOTE = "العقد من ماكرو المستخدم"
 EXIST_URL = API_BASE + "/Employee/GetExistEmployee"
+SEARCH_URL = API_BASE + "/Employee/GetEmployeeByEmpFlag"
 FULL_URL = API_BASE + "/Employee/GetEmployeeFullData"
 
 
@@ -400,58 +403,93 @@ def post_step(state, title, url, body, extra=None, try_variant=False):
     return rec, status in (401, 403, 429)
 
 
-def run_lookup(token, ident, emit):
-    """نداءين بالترتيب: بحث بالرقم القومي ثم البيانات الكاملة. بيوقف عند أول 401/403/429/فشل اتصال."""
+def build_extra(opts):
+    """هيدرز الخدمة: Ed وSc وMd وTy، وUt (توكن التطبيق) لو اتلصق. القيم من حقول المستخدم."""
+    extra = {"Ty": "4"}
+    for key, name in (("ed", "Ed"), ("sc", "Sc"), ("md", "Md")):
+        value = re.sub(r"\s+", "", str(opts.get(key, "") or ""))
+        if value:
+            extra[name] = value
+    ut = clean_token(opts.get("ut", ""))[0]
+    if ut:
+        extra["Ut"] = ut
+    return extra
+
+
+def search_body(ident, opts):
+    def num(value):
+        value = re.sub(r"\s+", "", str(value or ""))
+        return int(value) if value.isdigit() else value
+    return {"draw": 1, "columns": [], "order": [], "start": 0, "length": 50,
+            "search": {"value": "", "regex": False}, "userType": 4,
+            "EdaraCode": num(opts.get("ed")), "schoolCode": num(opts.get("sc")),
+            "searchCriteria": ident}
+
+
+def run_lookup(token, ident, emit, opts=None):
+    """نداءين بالترتيب: بحث (GetEmployeeByEmpFlag، العقد من تسجيل المتصفح) ثم البيانات الكاملة. بيوقف عند أول 401/403/429/فشل اتصال."""
+    opts = opts or {}
     core, had_bearer = clean_token(token)
-    # الأول بالشكل اللي اتلصق بيه (مع Bearer لو كان فيه، من غير لو مفيش)
     state = {"core": core, "bearer_first": had_bearer}
+    extra = build_extra(opts)
     results = []
     emit("progress", "1) بحث بالرقم القومي…")
-    rec, stop = post_step(state, "1) بحث بالرقم القومي", EXIST_URL, {"SearchCriteria": ident}, try_variant=True)
+    rec, stop = post_step(state, "1) بحث بالرقم القومي", SEARCH_URL, search_body(ident, opts), extra)
+    note = "هيدرز اتبعتت: " + "،".join(sorted(extra.keys()))
+    rec["title"] += " [" + note + "]"
     results.append(rec)
     emit("attempt", rec)
     first = rec["payload"]
     emp = find_emp_code(first) if first is not None else ""
     if not stop and first is not None and not emp:
-        rec["verdict"] += " — الرد مختلف عن المتوقع: مفيش empCode"
+        rec["verdict"] += " — الرد مختلف عن المتوقع: مفيش empCode (يمكن مفيش نتيجة)"
         rec["level"] = "warn"
     full = None
     if not stop and emp:
-        ed = sc = ""
-        pairs = []
-        walk_json(first, pairs)
-        for key, value in pairs:
-            k = normalize_key(key)
-            if k == "edaracode" and not ed:
-                ed = str(value)
-            if k == "schoolcode" and not sc:
-                sc = str(value)
         time.sleep(1.5)
         emit("progress", "2) البيانات الكاملة…")
         try:
             body = {"empCode": int(emp)}
         except ValueError:
             body = {"empCode": emp}
-        rec2, stop = post_step(state, "2) البيانات الكاملة", FULL_URL, body,
-                               {"Ed": ed, "Sc": sc, "Ty": "4", "Md": "0"})
+        extra2 = dict(extra)
+        extra2["Md"] = "0"
+        rec2, stop = post_step(state, "2) البيانات الكاملة", FULL_URL, body, extra2)
+        rec2["title"] += " [Md=0 من الماكرو، غير مؤكد من المتصفح]"
         results.append(rec2)
         emit("attempt", rec2)
         full = rec2["payload"]
-        if full is not None and not extract_fields(full) and False:
-            pass
     return {"results": results, "emp_code": emp, "full": full, "first": first,
             "token": state.get("working") or token, "stopped": stop}
 
 
-def fetch_sheet(token, code):
+def merge_rows(*payloads):
+    merged = None
+    for payload in payloads:
+        if payload is None:
+            continue
+        rows = extract_fields(payload)
+        if merged is None:
+            merged = [list(r) for r in rows]
+        else:
+            for old, new in zip(merged, rows):
+                if not old[2] and new[2]:
+                    old[2] = new[2]
+    return [tuple(r) for r in (merged or [])]
+
+
+def fetch_sheet(token, code, opts=None):
     url = SHEET_URL.format(emp=urllib.parse.quote(code))
     core, had_bearer = clean_token(token)
     header = ("Bearer " + core) if had_bearer else core
     try:
-        status, ctype, payload, seconds = http_call("GET", url, header, accept="application/pdf")
+        status, ctype, payload, seconds = http_call("GET", url, header, accept="application/pdf",
+                                                    extra=build_extra(opts or {}))
         if status == 200 and payload[:4] == b"%PDF":
             return {"ok": True, "bytes": payload}
         verdict, _ = classify(status, ctype, payload)
+        if status in (401, 403):
+            verdict += " | رد الخدمة: " + safe_snippet(payload)
         return {"ok": False, "message": verdict}
     except Exception as error:
         return {"ok": False, "message": "فشل الاتصال: " + type(error).__name__}
@@ -578,6 +616,15 @@ def run_gui(demo=False, shot=None):
     token_entry.pack(side="right", fill="x", expand=True, ipady=6)
     ttk.Button(row1, text="مسح", command=lambda: token_var.set("")).pack(side="left", padx=(8, 0))
     ttk.Checkbutton(row1, text="إظهار", variable=reveal_var, command=toggle_reveal).pack(side="left", padx=(8, 0))
+    row1b = ttk.Frame(c1, style="Card.TFrame")
+    row1b.pack(fill="x", pady=(8, 0))
+    ut_var = tk.StringVar()
+    ut_entry = entry(row1b, show="•")
+    ut_entry.configure(textvariable=ut_var)
+    ttk.Button(row1b, text="لصق Ut", command=lambda: paste_into(ut_var)).pack(side="right", padx=(8, 0))
+    ut_entry.pack(side="right", fill="x", expand=True, ipady=6)
+    ttk.Button(row1b, text="مسح", command=lambda: ut_var.set("")).pack(side="left", padx=(8, 0))
+    ttk.Label(row1b, text="Ut (التوكن التاني، هيدر Ut)").pack(side="left", padx=(8, 0))
     token_state.pack(fill="x", pady=(6, 0))
     token_var.trace_add("write", refresh_token)
 
@@ -593,6 +640,14 @@ def run_gui(demo=False, shot=None):
     ttk.Button(row2, text="لصق", command=lambda: paste_into(id_var, clean=True)).pack(side="right", padx=(8, 0))
     id_entry.pack(side="right", fill="x", expand=True, ipady=6)
     run_button.pack(side="left", padx=(8, 0))
+    row2b = ttk.Frame(c2, style="Card.TFrame")
+    row2b.pack(fill="x", pady=(8, 0))
+    ed_var, sc_var, md_var = tk.StringVar(), tk.StringVar(), tk.StringVar(value="14")
+    for label, var, width in (("كود الإدارة (Ed)", ed_var, 10), ("كود المدرسة (Sc)", sc_var, 14), ("Md", md_var, 5)):
+        ttk.Label(row2b, text=label).pack(side="right", padx=(10, 4))
+        e = entry(row2b)
+        e.configure(textvariable=var, width=width)
+        e.pack(side="right", ipady=4)
     id_hint = ttk.Label(c2, text="", style="Hint.TLabel", anchor="e", justify="right")
     id_hint.pack(fill="x", pady=(6, 0))
     sheet_var = tk.BooleanVar(value=False)
@@ -691,6 +746,9 @@ def run_gui(demo=False, shot=None):
         run_button.configure(state=state)
         sheet_button.configure(state=state)
 
+    def current_opts():
+        return {"ut": ut_var.get(), "ed": ed_var.get(), "sc": sc_var.get(), "md": md_var.get()}
+
     def start_lookup():
         token = token_var.get().strip()
         ident = re.sub(r"\s+", "", id_var.get())
@@ -700,6 +758,10 @@ def run_gui(demo=False, shot=None):
         if not ident:
             messagebox.showwarning("ناقص رقم", "اكتب الرقم القومي.")
             return
+        opts = current_opts()
+        if not opts["ut"].strip():
+            if not messagebox.askyesno("Ut ناقص", "حقل Ut فاضي. الخدمة على الأغلب هترفض من غيره. تكمل؟"):
+                return
         attempts.delete(*attempts.get_children())
         fields.delete(*fields.get_children())
         sheet_state.configure(text="")
@@ -707,7 +769,7 @@ def run_gui(demo=False, shot=None):
 
         def work():
             try:
-                out = run_lookup(token, ident, lambda kind, data: events.put((kind, data)))
+                out = run_lookup(token, ident, lambda kind, data: events.put((kind, data)), opts)
             except Exception as error:
                 out = {"error": type(error).__name__}
             events.put(("lookup_done", out))
@@ -724,9 +786,10 @@ def run_gui(demo=False, shot=None):
             return
         set_busy(True)
         sheet_state.configure(text="بنجيب الصحيفة…")
+        opts = current_opts()
 
         def work():
-            events.put(("sheet_done", (code, fetch_sheet(token, code))))
+            events.put(("sheet_done", (code, fetch_sheet(token, code, opts))))
         threading.Thread(target=work, daemon=True).start()
 
     def lookup_done(out):
@@ -740,9 +803,9 @@ def run_gui(demo=False, shot=None):
         code = out.get("emp_code") or ""
         if code:
             emp_var.set(code)
-        source = out.get("full") if out.get("full") is not None else out.get("first")
-        if source is not None:
-            fill_fields(extract_fields(source))
+        rows = merge_rows(out.get("full"), out.get("first"))
+        if rows:
+            fill_fields(rows)
         if sheet_var.get() and code and not out.get("stopped"):
             start_sheet(code, token=out.get("token"))
 
@@ -914,6 +977,17 @@ def selftest():
     _sum = claim_summary("a." + _pl + ".c")
     check("claim summary shows aud iss exp", "aud=api://x" in _sum and "<GUID>" in _sum and "باقي" in _sum)
     check("claim summary hides personal", "SECRETNAME" not in _sum and "OIDVAL" not in _sum and "12345678-1234" not in _sum)
+    _opts = {"ed": "704", "sc": "123", "md": "14", "ut": "Bearer u.t.k"}
+    _body = search_body("29708012700328", _opts)
+    check("search body shape", _body["userType"] == 4 and _body["EdaraCode"] == 704 and _body["schoolCode"] == 123
+          and _body["searchCriteria"] == "29708012700328" and _body["search"] == {"value": "", "regex": False}
+          and _body["length"] == 50 and _body["draw"] == 1)
+    _extra = build_extra(_opts)
+    check("headers Ed Sc Md Ty Ut", _extra == {"Ty": "4", "Ed": "704", "Sc": "123", "Md": "14", "Ut": "u.t.k"})
+    _resp = {"data": [{"empCode": 77, "fullName": "اسم وهمي", "edaraName": "إدارة وهمية", "gehaName": "جهة وهمية", "jobName": "وظيفة وهمية"}]}
+    _rows = dict((n, v) for _l, n, v in merge_rows(None, _resp))
+    check("search response fields", _rows["employeeCode"] == "77" and _rows["edaraName"] == "إدارة وهمية"
+          and _rows["currentJob"] == "وظيفة وهمية" and _rows["fullName"] == "اسم وهمي")
     check("empty token status", token_summary("")[1] == "idle")
     check("bad token status", token_summary("abc")[1] == "warn")
     check("safe filename", safe_filename("297/080:12") == "297_080_12")
