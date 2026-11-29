@@ -23,7 +23,7 @@ import urllib.request
 from datetime import datetime, timezone
 
 APP_NAME = "AminTech — أداة استعلام المعلمين"
-APP_VERSION = "0.7"
+APP_VERSION = "0.8"
 
 # نقطة الخدمة الأساسية مأخوذة من باكدج الموقع نفسه (main.f2936e15a59047de.js).
 API_BASE = "https://professopi.emis.gov.eg/api"
@@ -214,6 +214,33 @@ def classify(status, content_type, body_bytes):
     return "رد %d" % status, "warn"
 
 
+LAST = {"headers": {}}
+
+
+def safe_snippet(payload, limit=300):
+    """مقتطف من رد الخدمة بعد إخفاء أي أرقام طويلة وأي نص طويل شبه توكن. للتشخيص فقط."""
+    text = (payload or b"")[:2000].decode("utf-8", "replace")
+    text = re.sub(r"\s+", " ", text).strip()
+    text = re.sub(r"\d{5,}", "•••", text)
+    text = re.sub(r"[A-Za-z0-9_\-\.]{30,}", "•••", text)
+    return text[:limit] if text else "(جسم الرد فاضي)"
+
+
+def claim_info(token):
+    """أسماء مفاتيح التوكن بس (من غير قيم) + قيم ed/sc لو موجودة عشان تتبعت كهيدر."""
+    claims = jwt_claims(token) or {}
+    names = sorted(str(k) for k in claims.keys())
+    ed = sc = ""
+    for k, v in claims.items():
+        key = normalize_key(str(k))
+        if isinstance(v, (str, int)) and str(v).isdigit() and len(str(v)) <= 12:
+            if "edara" in key and not ed:
+                ed = str(v)
+            if ("school" in key or key in ("sc", "schoolcode")) and not sc:
+                sc = str(v)
+    return names, ed, sc
+
+
 def clean_token(raw):
     """تنضيف اللصق: بيشيل المسافات والأسطر الجديدة وعلامات الاقتباس وكلمة Authorization: وبيرجّع (توكن نضيف، فيه Bearer؟)."""
     text = (raw or "").strip()
@@ -253,10 +280,12 @@ def http_call(method, url, token, body=None, timeout=25, accept="application/jso
     started = time.time()
     try:
         with urllib.request.urlopen(request, timeout=timeout, context=context) as response:
+            LAST["headers"] = dict(response.headers.items())
             payload = response.read()
             return response.status, response.headers.get("Content-Type", ""), payload, time.time() - started
     except urllib.error.HTTPError as error:
         payload = error.read() if hasattr(error, "read") else b""
+        LAST["headers"] = dict(error.headers.items()) if error.headers else {}
         return error.code, error.headers.get("Content-Type", "") if error.headers else "", payload, time.time() - started
 
 
@@ -290,16 +319,18 @@ def _record(title, url, status, verdict, level, seconds, payload=None):
             "level": level, "status": str(status), "seconds": round(seconds, 2), "payload": payload}
 
 
-def post_step(state, title, url, body, extra=None):
-    """نداء واحد. الأول بالشكل المناسب للصق، ولو 401 مرة واحدة بس بالشكل التاني. بيرجّع (سجل، توقف؟)."""
+def post_step(state, title, url, body, extra=None, try_variant=False):
+    """نداء واحد. 401: مرة بالشكل التاني للهيدر، ولو لسه 401 ومعاه try_variant مرة بالهيدرز الإضافية. بيرجّع (سجل، توقف؟)."""
     core = state["core"]
     first = ("Bearer " + core) if state["bearer_first"] else core
     second = core if state["bearer_first"] else ("Bearer " + core)
     if state.get("working"):
         first, second = state["working"], None
+    notes = []
     try:
         status, ctype, payload, seconds = http_call("POST", url, first, body, extra=extra)
-        note = "الهيدر: " + header_form(first)
+        notes.append("الهيدر: " + header_form(first))
+        resp_headers = dict(LAST["headers"])
         if status == 401 and second and not state.get("alt_tried"):
             state["alt_tried"] = True
             time.sleep(1.5)
@@ -307,14 +338,36 @@ def post_step(state, title, url, body, extra=None):
             if s2 != 401:
                 state["working"] = second
                 status, ctype, payload, seconds = s2, c2, p2, t2
-                note = "نجح الهيدر التاني: " + header_form(second)
+                notes = ["نجح الهيدر التاني: " + header_form(second)]
             else:
-                note = "الشكلين رجعوا 401 — الأول: " + header_form(first) + " | التاني: " + header_form(second)
+                notes.append("الشكل التاني برضه 401: " + header_form(second))
+        if status == 401 and try_variant and not state.get("variant_tried"):
+            state["variant_tried"] = True
+            names, ed, sc = claim_info(core)
+            vextra = {"Ty": "4", "Md": "0"}
+            if ed:
+                vextra["Ed"] = ed
+            if sc:
+                vextra["Sc"] = sc
+            time.sleep(1.5)
+            s3, c3, p3, t3 = http_call("POST", url, first, body, extra=dict(extra or {}, **vextra))
+            notes.append("نسخة بهيدرز إضافية (%s) رجعت %d" % ("،".join(sorted(vextra.keys())), s3))
+            if s3 != 401:
+                state["working"] = first
+                state["extra"] = vextra
+                status, ctype, payload, seconds = s3, c3, p3, t3
+            notes.append("مفاتيح التوكن: " + (",".join(names) if names else "غير مقروءة"))
         elif status != 401:
-            state["working"] = first
+            state["working"] = state.get("working") or first
     except Exception as error:
         return _record(title, url, "-", "فشل الاتصال: " + type(error).__name__, "bad", 0.0), True
     verdict, level = classify(status, ctype, payload)
+    if status in (401, 403):
+        names_h = ",".join(sorted(k for k in LAST["headers"].keys()))
+        wa = LAST["headers"].get("WWW-Authenticate", "")
+        verdict += " | رد الخدمة: " + safe_snippet(payload)
+        if wa:
+            verdict += " | WWW-Authenticate: " + safe_snippet(wa.encode("utf-8"), 120)
     parsed = None
     if level == "ok" and "json" in (ctype or "").lower():
         try:
@@ -322,7 +375,7 @@ def post_step(state, title, url, body, extra=None):
         except Exception:
             parsed = None
     rec = _record(title, url, status, verdict, level, seconds, parsed)
-    rec["title"] = title + " [" + note + "]"
+    rec["title"] = title + " [" + " ؛ ".join(notes) + "]"
     return rec, status in (401, 403, 429)
 
 
@@ -333,7 +386,7 @@ def run_lookup(token, ident, emit):
     state = {"core": core, "bearer_first": had_bearer}
     results = []
     emit("progress", "1) بحث بالرقم القومي…")
-    rec, stop = post_step(state, "1) بحث بالرقم القومي", EXIST_URL, {"SearchCriteria": ident})
+    rec, stop = post_step(state, "1) بحث بالرقم القومي", EXIST_URL, {"SearchCriteria": ident}, try_variant=True)
     results.append(rec)
     emit("attempt", rec)
     first = rec["payload"]
@@ -831,6 +884,9 @@ def selftest():
     check("clean json", clean_token('{"token":"abc.def.ghi"}') == ("abc.def.ghi", False))
     check("clean wrapped", clean_token("abc.def\nghi") == ("abc.defghi", False))
     check("header form hides token", "abc" not in header_form("Bearer abc.def.ghi"))
+    check("snippet redacts", "123456789" not in safe_snippet(b'{"m":"user 123456789 denied"}'))
+    check("snippet hides long", "abcdefghijklmnopqrstuvwxyz0123456789" not in safe_snippet(b"tok abcdefghijklmnopqrstuvwxyz0123456789"))
+    check("claim keys only", claim_info("aaa.bbb.ccc")[0] == [])
     check("empty token status", token_summary("")[1] == "idle")
     check("bad token status", token_summary("abc")[1] == "warn")
     check("safe filename", safe_filename("297/080:12") == "297_080_12")
