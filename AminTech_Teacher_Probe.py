@@ -23,7 +23,7 @@ import urllib.request
 from datetime import datetime, timezone
 
 APP_NAME = "AminTech — أداة استعلام المعلمين"
-APP_VERSION = "0.10"
+APP_VERSION = "0.11"
 
 # نقطة الخدمة الأساسية مأخوذة من باكدج الموقع نفسه (main.f2936e15a59047de.js).
 API_BASE = "https://professopi.emis.gov.eg/api"
@@ -452,12 +452,21 @@ def run_lookup(token, ident, emit, opts=None):
             body = {"empCode": int(emp)}
         except ValueError:
             body = {"empCode": emp}
-        extra2 = dict(extra)
-        extra2["Md"] = "0"
-        rec2, stop = post_step(state, "2) البيانات الكاملة", FULL_URL, body, extra2)
-        rec2["title"] += " [Md=0 من الماكرو، غير مؤكد من المتصفح]"
+        rec2, stop = post_step(state, "2) البيانات الكاملة", FULL_URL, body, extra)
+        rec2["title"] += " [Md=" + str(extra.get("Md", "-")) + " زي البحث]"
         results.append(rec2)
         emit("attempt", rec2)
+        if rec2["status"] == "403" and extra.get("Md") != "0":
+            # محاولة تانية واحدة بس بـMd=0 (من الماكرو)
+            time.sleep(1.5)
+            emit("progress", "2) إعادة بـMd=0…")
+            extra2 = dict(extra)
+            extra2["Md"] = "0"
+            rec3, stop = post_step(state, "2) البيانات الكاملة (محاولة تانية)", FULL_URL, body, extra2)
+            rec3["title"] += " [Md=0 من الماكرو]"
+            results.append(rec3)
+            emit("attempt", rec3)
+            rec2 = rec3 if rec3["payload"] is not None else rec2
         full = rec2["payload"]
     return {"results": results, "emp_code": emp, "full": full, "first": first,
             "token": state.get("working") or token, "stopped": stop}
@@ -479,18 +488,28 @@ def merge_rows(*payloads):
 
 
 def fetch_sheet(token, code, opts=None):
+    """الصحيفة: GET بنفس الهيدرز (Md من الحقل). لو 403 مرة واحدة بس بـMd=0."""
     url = SHEET_URL.format(emp=urllib.parse.quote(code))
     core, had_bearer = clean_token(token)
     header = ("Bearer " + core) if had_bearer else core
+    extra = build_extra(opts or {})
+    notes = []
     try:
-        status, ctype, payload, seconds = http_call("GET", url, header, accept="application/pdf",
-                                                    extra=build_extra(opts or {}))
-        if status == 200 and payload[:4] == b"%PDF":
-            return {"ok": True, "bytes": payload}
-        verdict, _ = classify(status, ctype, payload)
-        if status in (401, 403):
-            verdict += " | رد الخدمة: " + safe_snippet(payload)
-        return {"ok": False, "message": verdict}
+        for attempt in range(2):
+            status, ctype, payload, seconds = http_call("GET", url, header, accept="application/pdf", extra=extra)
+            if status == 200 and payload[:4] == b"%PDF":
+                return {"ok": True, "bytes": payload, "note": "Md=" + str(extra.get("Md", "-"))}
+            verdict, _ = classify(status, ctype, payload)
+            if status in (401, 403):
+                verdict += " | رد الخدمة: " + safe_snippet(payload)
+            notes.append("Md=%s: %s" % (extra.get("Md", "-"), verdict))
+            if status == 403 and attempt == 0 and extra.get("Md") != "0":
+                time.sleep(1.5)
+                extra = dict(extra)
+                extra["Md"] = "0"
+                continue
+            break
+        return {"ok": False, "message": " ؛ ".join(notes)}
     except Exception as error:
         return {"ok": False, "message": "فشل الاتصال: " + type(error).__name__}
 
@@ -988,6 +1007,7 @@ def selftest():
     _rows = dict((n, v) for _l, n, v in merge_rows(None, _resp))
     check("search response fields", _rows["employeeCode"] == "77" and _rows["edaraName"] == "إدارة وهمية"
           and _rows["currentJob"] == "وظيفة وهمية" and _rows["fullName"] == "اسم وهمي")
+    check("version bumped", APP_VERSION == "0.11")
     check("empty token status", token_summary("")[1] == "idle")
     check("bad token status", token_summary("abc")[1] == "warn")
     check("safe filename", safe_filename("297/080:12") == "297_080_12")
