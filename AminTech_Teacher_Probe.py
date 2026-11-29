@@ -23,7 +23,7 @@ import urllib.request
 from datetime import datetime, timezone
 
 APP_NAME = "AminTech — أداة استعلام المعلمين"
-APP_VERSION = "0.6"
+APP_VERSION = "0.7"
 
 # نقطة الخدمة الأساسية مأخوذة من باكدج الموقع نفسه (main.f2936e15a59047de.js).
 API_BASE = "https://professopi.emis.gov.eg/api"
@@ -96,7 +96,7 @@ def jwt_claims(token):
 
 
 def token_summary(token):
-    token = (token or "").strip()
+    token = clean_token(token)[0]
     if not token:
         return "مفيش توكن", "idle"
     if not looks_like_jwt(token):
@@ -214,6 +214,27 @@ def classify(status, content_type, body_bytes):
     return "رد %d" % status, "warn"
 
 
+def clean_token(raw):
+    """تنضيف اللصق: بيشيل المسافات والأسطر الجديدة وعلامات الاقتباس وكلمة Authorization: وبيرجّع (توكن نضيف، فيه Bearer؟)."""
+    text = (raw or "").strip()
+    m = re.search(r'"(?:access_?token|token|accessToken)"\s*:\s*"([^"]+)"', text, flags=re.I)
+    if m:
+        text = m.group(1)
+    text = re.sub(r"^\s*authorization\s*:\s*", "", text, flags=re.I)
+    text = text.strip().strip("\"'`").strip()
+    had_bearer = bool(re.match(r"^bearer\s+", text, flags=re.I))
+    text = re.sub(r"^bearer\s+", "", text, flags=re.I).strip().strip("\"'`").strip()
+    text = re.sub(r"\s+", "", text)
+    return text, had_bearer
+
+
+def header_form(value):
+    """وصف الهيدر من غير التوكن نفسه."""
+    scheme = "Bearer + توكن" if value.lower().startswith("bearer ") else "توكن بس (من غير Bearer)"
+    body = re.sub(r"^bearer\s+", "", value, flags=re.I)
+    return "%s، طول التوكن %d حرف، %d نقطة" % (scheme, len(body), body.count("."))
+
+
 def http_call(method, url, token, body=None, timeout=25, accept="application/json", extra=None):
     """نداء واحد فقط. بيرجّع (status, content_type, bytes, seconds) أو يرفع استثناء."""
     data = None
@@ -270,25 +291,27 @@ def _record(title, url, status, verdict, level, seconds, payload=None):
 
 
 def post_step(state, title, url, body, extra=None):
-    """نداء واحد. لو رجع 401 بيجرب مرة واحدة بس الشكل التاني للهيدر. بيرجّع (سجل، توقف؟)."""
-    token = state["token"]
+    """نداء واحد. الأول بالشكل المناسب للصق، ولو 401 مرة واحدة بس بالشكل التاني. بيرجّع (سجل، توقف؟)."""
+    core = state["core"]
+    first = ("Bearer " + core) if state["bearer_first"] else core
+    second = core if state["bearer_first"] else ("Bearer " + core)
+    if state.get("working"):
+        first, second = state["working"], None
     try:
-        status, ctype, payload, seconds = http_call("POST", url, token, body, extra=extra)
-        if status == 401 and not state.get("alt_tried"):
+        status, ctype, payload, seconds = http_call("POST", url, first, body, extra=extra)
+        note = "الهيدر: " + header_form(first)
+        if status == 401 and second and not state.get("alt_tried"):
             state["alt_tried"] = True
-            raw = token.strip()
-            if re.match(r"^Bearer\s+", raw, flags=re.I):
-                alt, alt_name = re.sub(r"^Bearer\s+", "", raw, flags=re.I), "من غير Bearer"
-            else:
-                alt, alt_name = "Bearer " + raw, "مع Bearer"
             time.sleep(1.5)
-            s2, c2, p2, t2 = http_call("POST", url, alt, body, extra=extra)
+            s2, c2, p2, t2 = http_call("POST", url, second, body, extra=extra)
             if s2 != 401:
-                state["token"] = alt
+                state["working"] = second
                 status, ctype, payload, seconds = s2, c2, p2, t2
-                title += " (نجح الشكل التاني للهيدر: " + alt_name + ")"
+                note = "نجح الهيدر التاني: " + header_form(second)
             else:
-                title += " (الشكلين للهيدر رجعوا 401)"
+                note = "الشكلين رجعوا 401 — الأول: " + header_form(first) + " | التاني: " + header_form(second)
+        elif status != 401:
+            state["working"] = first
     except Exception as error:
         return _record(title, url, "-", "فشل الاتصال: " + type(error).__name__, "bad", 0.0), True
     verdict, level = classify(status, ctype, payload)
@@ -298,12 +321,16 @@ def post_step(state, title, url, body, extra=None):
             parsed = json.loads(payload.decode("utf-8", "replace"))
         except Exception:
             parsed = None
-    return _record(title, url, status, verdict, level, seconds, parsed), status in (401, 403, 429)
+    rec = _record(title, url, status, verdict, level, seconds, parsed)
+    rec["title"] = title + " [" + note + "]"
+    return rec, status in (401, 403, 429)
 
 
 def run_lookup(token, ident, emit):
     """نداءين بالترتيب: بحث بالرقم القومي ثم البيانات الكاملة. بيوقف عند أول 401/403/429/فشل اتصال."""
-    state = {"token": token}
+    core, had_bearer = clean_token(token)
+    # الأول بالشكل اللي اتلصق بيه (مع Bearer لو كان فيه، من غير لو مفيش)
+    state = {"core": core, "bearer_first": had_bearer}
     results = []
     emit("progress", "1) بحث بالرقم القومي…")
     rec, stop = post_step(state, "1) بحث بالرقم القومي", EXIST_URL, {"SearchCriteria": ident})
@@ -339,13 +366,15 @@ def run_lookup(token, ident, emit):
         if full is not None and not extract_fields(full) and False:
             pass
     return {"results": results, "emp_code": emp, "full": full, "first": first,
-            "token": state["token"], "stopped": stop}
+            "token": state.get("working") or token, "stopped": stop}
 
 
 def fetch_sheet(token, code):
     url = SHEET_URL.format(emp=urllib.parse.quote(code))
+    core, had_bearer = clean_token(token)
+    header = ("Bearer " + core) if had_bearer else core
     try:
-        status, ctype, payload, seconds = http_call("GET", url, token, accept="application/pdf")
+        status, ctype, payload, seconds = http_call("GET", url, header, accept="application/pdf")
         if status == 200 and payload[:4] == b"%PDF":
             return {"ok": True, "bytes": payload}
         verdict, _ = classify(status, ctype, payload)
@@ -795,6 +824,13 @@ def selftest():
     check("html login classified", classify(200, "text/html", b"<html>login microsoft</html>")[1] == "bad")
     check("json list classified", classify(200, "application/json", b"[1,2,3]")[1] == "ok")
     check("pdf classified", classify(200, "application/pdf", b"%PDF-1.4")[0].startswith("رد PDF"))
+    check("clean plain", clean_token("  abc.def.ghi\n") == ("abc.def.ghi", False))
+    check("clean bearer", clean_token("Bearer abc.def.ghi") == ("abc.def.ghi", True))
+    check("clean quoted bearer", clean_token('"Bearer abc.def.ghi"') == ("abc.def.ghi", True))
+    check("clean header line", clean_token("Authorization: Bearer abc.def.ghi\r\n") == ("abc.def.ghi", True))
+    check("clean json", clean_token('{"token":"abc.def.ghi"}') == ("abc.def.ghi", False))
+    check("clean wrapped", clean_token("abc.def\nghi") == ("abc.defghi", False))
+    check("header form hides token", "abc" not in header_form("Bearer abc.def.ghi"))
     check("empty token status", token_summary("")[1] == "idle")
     check("bad token status", token_summary("abc")[1] == "warn")
     check("safe filename", safe_filename("297/080:12") == "297_080_12")
