@@ -23,7 +23,7 @@ import urllib.request
 from datetime import datetime, timezone
 
 APP_NAME = "AminTech — أداة استعلام المعلمين"
-APP_VERSION = "0.12"
+APP_VERSION = "0.13"
 
 # نقطة الخدمة الأساسية مأخوذة من باكدج الموقع نفسه (main.f2936e15a59047de.js).
 API_BASE = "https://professopi.emis.gov.eg/api"
@@ -1063,7 +1063,7 @@ def selftest():
     _rows = dict((n, v) for _l, n, v in merge_rows(None, _resp))
     check("search response fields", _rows["employeeCode"] == "77" and _rows["edaraName"] == "إدارة وهمية"
           and _rows["currentJob"] == "وظيفة وهمية" and _rows["fullName"] == "اسم وهمي")
-    check("version bumped", APP_VERSION == "0.12")
+    check("version bumped", APP_VERSION == "0.13")
     _s1 = {"draw": 1, "recordsTotal": 0, "recordsFiltered": 0, "data": []}
     check("structure empty data", "data:قايمة(0)" in structure_summary(_s1) and "recordsTotal:رقم=0" in structure_summary(_s1))
     _s2 = {"data": [{"fullName": "SECRETNAME", "employeeNo": 1662496, "x": 1}]}
