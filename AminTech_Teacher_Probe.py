@@ -23,7 +23,7 @@ import urllib.request
 from datetime import datetime, timezone
 
 APP_NAME = "AminTech — أداة استعلام المعلمين"
-APP_VERSION = "0.11"
+APP_VERSION = "0.12"
 
 # نقطة الخدمة الأساسية مأخوذة من باكدج الموقع نفسه (main.f2936e15a59047de.js).
 API_BASE = "https://professopi.emis.gov.eg/api"
@@ -146,6 +146,11 @@ def walk_json(node, out, depth=0):
         for key, value in node.items():
             if isinstance(value, (dict, list)):
                 walk_json(value, out, depth + 1)
+            elif isinstance(value, str) and value[:1] in "{[" and len(value) < 200000:
+                try:
+                    walk_json(json.loads(value), out, depth + 1)
+                except Exception:
+                    out.append((normalize_key(key), value))
             else:
                 out.append((normalize_key(key), value))
     elif isinstance(node, list):
@@ -172,13 +177,64 @@ def extract_fields(payload):
     return rows
 
 
+EMP_KEYS = ("empcode", "employeecode", "empid", "employeeid", "empno", "employeeno", "empnumber")
+SAFE_VALUE_KEYS = ("draw", "recordstotal", "recordsfiltered", "total", "totalcount", "count", "success",
+                   "status", "issuccess", "haserror", "iserror")
+
+
 def find_emp_code(payload):
+    """كود الموظف من أي شكل: أسماء معروفة أولًا، وبعدها أي مفتاح فيه emp مع code/id/no وقيمته أرقام."""
     pairs = []
     walk_json(payload, pairs)
     for key, value in pairs:
-        if normalize_key(key) in ("empcode", "employeecode") and value not in (None, ""):
+        if key in EMP_KEYS and value not in (None, ""):
+            return str(value)
+    for key, value in pairs:
+        if "emp" in key and any(t in key for t in ("code", "id", "no", "num")) and "national" not in key \
+                and isinstance(value, (int, str)) and str(value).isdigit() and 3 <= len(str(value)) <= 9:
             return str(value)
     return ""
+
+
+def structure_summary(payload, limit=500):
+    """وصف شكل الرد من غير بيانات شخصية: أسماء المفاتيح وأنواعها وأطوال القوايم، وقيم رقمية/منطقية عامة بس
+    (draw وrecordsTotal وغيرها) وأسماء المفاتيح اللي جوه أول عنصر في أي قايمة."""
+    out = []
+
+    def kind(v):
+        if isinstance(v, dict):
+            return "كائن(%d)" % len(v)
+        if isinstance(v, list):
+            return "قايمة(%d)" % len(v)
+        if isinstance(v, bool):
+            return "منطقي"
+        if isinstance(v, (int, float)):
+            return "رقم"
+        if v is None:
+            return "null"
+        return "نص"
+
+    def walk(node, path, depth):
+        if depth > 3 or len(out) > 40:
+            return
+        if isinstance(node, dict):
+            for key, value in node.items():
+                label = (path + "." if path else "") + str(key)
+                item = label + ":" + kind(value)
+                if normalize_key(key) in SAFE_VALUE_KEYS and isinstance(value, (int, float, bool)):
+                    item += "=" + str(value)
+                out.append(item)
+                if isinstance(value, (dict, list)):
+                    walk(value, label, depth + 1)
+        elif isinstance(node, list) and node:
+            walk(node[0], path + "[0]", depth + 1)
+
+    if isinstance(payload, (dict, list)):
+        walk(payload, "", 0)
+    else:
+        out.append(kind(payload))
+    text = " , ".join(out)
+    return text[:limit]
 
 
 def classify(status, content_type, body_bytes):
@@ -442,7 +498,7 @@ def run_lookup(token, ident, emit, opts=None):
     first = rec["payload"]
     emp = find_emp_code(first) if first is not None else ""
     if not stop and first is not None and not emp:
-        rec["verdict"] += " — الرد مختلف عن المتوقع: مفيش empCode (يمكن مفيش نتيجة)"
+        rec["verdict"] += " — الرد مختلف عن المتوقع: مفيش empCode (يمكن مفيش نتيجة). شكل الرد: " + structure_summary(first)
         rec["level"] = "warn"
     full = None
     if not stop and emp:
@@ -1007,7 +1063,14 @@ def selftest():
     _rows = dict((n, v) for _l, n, v in merge_rows(None, _resp))
     check("search response fields", _rows["employeeCode"] == "77" and _rows["edaraName"] == "إدارة وهمية"
           and _rows["currentJob"] == "وظيفة وهمية" and _rows["fullName"] == "اسم وهمي")
-    check("version bumped", APP_VERSION == "0.11")
+    check("version bumped", APP_VERSION == "0.12")
+    _s1 = {"draw": 1, "recordsTotal": 0, "recordsFiltered": 0, "data": []}
+    check("structure empty data", "data:قايمة(0)" in structure_summary(_s1) and "recordsTotal:رقم=0" in structure_summary(_s1))
+    _s2 = {"data": [{"fullName": "SECRETNAME", "employeeNo": 1662496, "x": 1}]}
+    check("tolerant emp code alt key", find_emp_code(_s2) == "1662496")
+    check("structure hides values", "SECRETNAME" not in structure_summary(_s2) and "1662496" not in structure_summary(_s2))
+    check("stringified json", find_emp_code({"d": '{"empCode": 55}'}) == "55")
+    check("nested object", find_emp_code({"result": {"items": [{"EmpCode": 9001}]}}) == "9001")
     check("empty token status", token_summary("")[1] == "idle")
     check("bad token status", token_summary("abc")[1] == "warn")
     check("safe filename", safe_filename("297/080:12") == "297_080_12")
