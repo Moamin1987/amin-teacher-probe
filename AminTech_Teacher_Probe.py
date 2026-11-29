@@ -23,7 +23,7 @@ import urllib.request
 from datetime import datetime, timezone
 
 APP_NAME = "AminTech — أداة استعلام المعلمين"
-APP_VERSION = "0.8"
+APP_VERSION = "0.9"
 
 # نقطة الخدمة الأساسية مأخوذة من باكدج الموقع نفسه (main.f2936e15a59047de.js).
 API_BASE = "https://professopi.emis.gov.eg/api"
@@ -241,6 +241,24 @@ def claim_info(token):
     return names, ed, sc
 
 
+def claim_summary(token):
+    """aud و iss (مع إخفاء أي GUID جوه iss لأنه بيشمل رقم المستأجر) والدقايق المتبقية على exp. مفيش أي حقل شخصي."""
+    claims = jwt_claims(token) or {}
+    parts = []
+    guid = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+    aud = claims.get("aud")
+    if aud is not None:
+        parts.append("aud=" + (",".join(str(x) for x in aud) if isinstance(aud, list) else str(aud))[:120])
+    iss = claims.get("iss")
+    if iss is not None:
+        parts.append("iss=" + re.sub(guid, "<GUID>", str(iss))[:120])
+    exp = claims.get("exp")
+    if isinstance(exp, (int, float)):
+        left = int((exp - time.time()) // 60)
+        parts.append("exp: باقي %d دقيقة" % left if left > 0 else "exp: منتهي من %d دقيقة" % abs(left))
+    return " ; ".join(parts)
+
+
 def clean_token(raw):
     """تنضيف اللصق: بيشيل المسافات والأسطر الجديدة وعلامات الاقتباس وكلمة Authorization: وبيرجّع (توكن نضيف، فيه Bearer؟)."""
     text = (raw or "").strip()
@@ -330,6 +348,9 @@ def post_step(state, title, url, body, extra=None, try_variant=False):
     try:
         status, ctype, payload, seconds = http_call("POST", url, first, body, extra=extra)
         notes.append("الهيدر: " + header_form(first))
+        info = claim_summary(core)
+        if info:
+            notes.append(info)
         resp_headers = dict(LAST["headers"])
         if status == 401 and second and not state.get("alt_tried"):
             state["alt_tried"] = True
@@ -887,6 +908,12 @@ def selftest():
     check("snippet redacts", "123456789" not in safe_snippet(b'{"m":"user 123456789 denied"}'))
     check("snippet hides long", "abcdefghijklmnopqrstuvwxyz0123456789" not in safe_snippet(b"tok abcdefghijklmnopqrstuvwxyz0123456789"))
     check("claim keys only", claim_info("aaa.bbb.ccc")[0] == [])
+    import base64 as _b
+    _pl = _b.urlsafe_b64encode(json.dumps({"aud": "api://x", "iss": "https://login.example/12345678-1234-1234-1234-123456789012/v2.0",
+                                          "exp": time.time() + 3600, "name": "SECRETNAME", "oid": "OIDVAL"}).encode()).decode().rstrip("=")
+    _sum = claim_summary("a." + _pl + ".c")
+    check("claim summary shows aud iss exp", "aud=api://x" in _sum and "<GUID>" in _sum and "باقي" in _sum)
+    check("claim summary hides personal", "SECRETNAME" not in _sum and "OIDVAL" not in _sum and "12345678-1234" not in _sum)
     check("empty token status", token_summary("")[1] == "idle")
     check("bad token status", token_summary("abc")[1] == "warn")
     check("safe filename", safe_filename("297/080:12") == "297_080_12")
