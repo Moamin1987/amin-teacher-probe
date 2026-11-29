@@ -24,4 +24,4 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create v0.12 dist/AminTech-Teacher-Probe.exe --title "AminTech Teacher Probe 0.12" --notes "AminTech Teacher Probe 0.12"
+        run: gh release create v0.13 dist/AminTech-Teacher-Probe.exe --title "AminTech Teacher Probe 0.13" --notes "AminTech Teacher Probe 0.13"
